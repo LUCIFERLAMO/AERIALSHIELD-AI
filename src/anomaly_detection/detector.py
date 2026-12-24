@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
+from imblearn.pipeline import Pipeline
 from sklearn.ensemble import IsolationForest, RandomForestClassifier
 from sklearn.feature_selection import mutual_info_classif
 from sklearn.metrics import (
@@ -32,7 +33,9 @@ from sklearn.preprocessing import RobustScaler
 from xgboost import XGBClassifier
 
 from src.config import MODELS_DIR, RESULTS_DIR, ensure_project_dirs, set_global_seed
-from src.datasets.dataset_generator import OBSERVABLE_FEATURES
+from src.datasets.balancing import make_oversampler
+from src.datasets.coverage import TrainingCoverage
+from src.datasets.dataset_generator import TELEMETRY_FEATURES
 
 
 @dataclass
@@ -56,6 +59,7 @@ class ModelEvaluation:
     fn_by_anomaly_type: Dict[str, int]
     fp_mean_sinr_db: float | None
     fp_mean_ber: float | None
+    f1_ci95: Optional[Tuple[float, float]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -186,6 +190,16 @@ class AutoencoderDetector:
         return (self.anomaly_score(x) >= self.threshold).astype(int)
 
 
+def f1_credible_interval(tn: int, fp: int, fn: int, tp: int, draws: int = 20_000) -> Tuple[float, float]:
+    """95% interval for F1 from a Dirichlet posterior over the confusion matrix (Jeffreys prior).
+
+    Unlike a bootstrap it does not collapse to zero width when a small test set has no errors.
+    """
+    p = np.random.default_rng(0).dirichlet(np.array([tn, fp, fn, tp]) + 0.5, size=draws)
+    f1 = 2 * p[:, 3] / (2 * p[:, 3] + p[:, 1] + p[:, 2])
+    return float(np.percentile(f1, 2.5)), float(np.percentile(f1, 97.5))
+
+
 def evaluate_predictions(
     model_name: str,
     y_true: np.ndarray,
@@ -239,6 +253,7 @@ def evaluate_predictions(
         fn_by_anomaly_type=fn_by_type,
         fp_mean_sinr_db=fp_mean_sinr,
         fp_mean_ber=fp_mean_ber,
+        f1_ci95=f1_credible_interval(tn, fp, fn, tp),
     )
 
 
@@ -250,7 +265,7 @@ class AnomalyDetectionSuite:
         feature_columns: Optional[List[str]] = None,
         seed: int = 42,
     ) -> None:
-        self.all_features = list(feature_columns or OBSERVABLE_FEATURES)
+        self.all_features = list(feature_columns or TELEMETRY_FEATURES)
         self.selected_features: List[str] = list(self.all_features)
         self.feature_importances: Dict[str, float] = {}
         self.seed = seed
@@ -258,7 +273,9 @@ class AnomalyDetectionSuite:
         self.scaler = RobustScaler()
         self.models: Dict[str, Any] = {}
         self.evaluations: Dict[str, ModelEvaluation] = {}
+        self.validation_evaluations: Dict[str, ModelEvaluation] = {}
         self.best_model_name: str = ""
+        self.coverage: Optional[TrainingCoverage] = None
         self.tuning_summary: Dict[str, Any] = {}
 
     def select_features(
@@ -284,26 +301,39 @@ class AnomalyDetectionSuite:
     def _subset_matrix(self, df: pd.DataFrame) -> np.ndarray:
         return df[self.selected_features].to_numpy(dtype=np.float64)
 
+    def _oversampled(self, clf: Any) -> Pipeline:
+        """Wrap a classifier so the minority class is oversampled only while fitting."""
+        return Pipeline([("oversample", make_oversampler(self.selected_features, self.seed)), ("clf", clf)])
+
+    @staticmethod
+    def _search_summary(search: RandomizedSearchCV) -> Dict[str, Any]:
+        """Best hyperparameters plus the leakage-free cross-validated F1 that chose them."""
+        summary = {k.removeprefix("clf__"): v for k, v in search.best_params_.items()}
+        summary["cv_f1_mean"] = float(search.best_score_)
+        summary["cv_f1_std"] = float(search.cv_results_["std_test_score"][search.best_index_])
+        return summary
+
     def fit_and_evaluate(
         self,
         train_df: pd.DataFrame,
         val_df: pd.DataFrame,
         test_df: pd.DataFrame,
-        train_balanced_df: Optional[pd.DataFrame] = None,
         tune_hyperparams: bool = True,
         save_artifacts: bool = True,
     ) -> Dict[str, ModelEvaluation]:
-        """Train RF, XGBoost, Isolation Forest, and Autoencoder; compare on test split."""
+        """Train four detectors, select the best on validation, and report test metrics.
+
+        `train_df` must be the raw imbalanced split. The supervised models oversample the
+        minority class inside an imblearn Pipeline, i.e. separately in each CV training fold.
+        """
         set_global_seed(self.seed)
-        train_sup_df = train_balanced_df if train_balanced_df is not None else train_df
+
+        self.coverage = TrainingCoverage(train_df)
 
         # Feature selection strictly on training data
         x_mi = train_df[self.all_features].to_numpy(dtype=np.float64)
         y_mi = train_df["label"].to_numpy(dtype=int)
         self.select_features(x_mi, y_mi)
-
-        x_train_sup = self._subset_matrix(train_sup_df)
-        y_train_sup = train_sup_df["label"].to_numpy(dtype=int)
 
         x_train_raw = self._subset_matrix(train_df)
         y_train_raw = train_df["label"].to_numpy(dtype=int)
@@ -312,27 +342,23 @@ class AnomalyDetectionSuite:
         x_val = self._subset_matrix(val_df)
         y_val = val_df["label"].to_numpy(dtype=int)
 
-        x_test = self._subset_matrix(test_df)
-        y_test = test_df["label"].to_numpy(dtype=int)
-
         # Fit scaler for models that benefit from scaled inputs (IF & AE handle or use scaled)
-        x_train_scaled = self.scaler.fit_transform(x_train_sup)
+        self.scaler.fit(x_train_raw)
         x_train_norm_scaled = self.scaler.transform(x_train_normal)
         x_val_scaled = self.scaler.transform(x_val)
-        x_test_scaled = self.scaler.transform(x_test)
 
         cv = StratifiedKFold(n_splits=3, shuffle=True, random_state=self.seed)
 
         # 1. Random Forest (with optional hyperparameter tuning)
         if tune_hyperparams:
-            rf_base = RandomForestClassifier(random_state=self.seed, n_jobs=-1)
+            rf_base = self._oversampled(RandomForestClassifier(random_state=self.seed, n_jobs=1))
             rf_search = RandomizedSearchCV(
                 rf_base,
                 param_distributions={
-                    "n_estimators": [120, 200, 300],
-                    "max_depth": [8, 12, 18, None],
-                    "min_samples_split": [2, 5, 10],
-                    "min_samples_leaf": [1, 2, 4],
+                    "clf__n_estimators": [120, 200, 300],
+                    "clf__max_depth": [8, 12, 18, None],
+                    "clf__min_samples_split": [2, 5, 10],
+                    "clf__min_samples_leaf": [1, 2, 4],
                 },
                 n_iter=8,
                 scoring="f1",
@@ -340,29 +366,29 @@ class AnomalyDetectionSuite:
                 random_state=self.seed,
                 n_jobs=-1,
             )
-            rf_search.fit(x_train_sup, y_train_sup)
+            rf_search.fit(x_train_raw, y_train_raw)
             rf_model = rf_search.best_estimator_
-            self.tuning_summary["RandomForest"] = rf_search.best_params_
+            self.tuning_summary["RandomForest"] = self._search_summary(rf_search)
         else:
-            rf_model = RandomForestClassifier(n_estimators=200, max_depth=14, random_state=self.seed, n_jobs=-1)
-            rf_model.fit(x_train_sup, y_train_sup)
+            rf_model = self._oversampled(
+                RandomForestClassifier(n_estimators=200, max_depth=14, random_state=self.seed, n_jobs=-1)
+            )
+            rf_model.fit(x_train_raw, y_train_raw)
         self.models["RandomForest"] = rf_model
 
         # 2. XGBoost
         if tune_hyperparams:
-            xgb_base = XGBClassifier(
-                eval_metric="logloss",
-                random_state=self.seed,
-                n_jobs=4,
+            xgb_base = self._oversampled(
+                XGBClassifier(eval_metric="logloss", random_state=self.seed, n_jobs=4)
             )
             xgb_search = RandomizedSearchCV(
                 xgb_base,
                 param_distributions={
-                    "n_estimators": [100, 180, 250],
-                    "max_depth": [3, 5, 7],
-                    "learning_rate": [0.05, 0.1, 0.2],
-                    "subsample": [0.8, 1.0],
-                    "colsample_bytree": [0.8, 1.0],
+                    "clf__n_estimators": [100, 180, 250],
+                    "clf__max_depth": [3, 5, 7],
+                    "clf__learning_rate": [0.05, 0.1, 0.2],
+                    "clf__subsample": [0.8, 1.0],
+                    "clf__colsample_bytree": [0.8, 1.0],
                 },
                 n_iter=8,
                 scoring="f1",
@@ -370,19 +396,21 @@ class AnomalyDetectionSuite:
                 random_state=self.seed,
                 n_jobs=1,
             )
-            xgb_search.fit(x_train_sup, y_train_sup)
+            xgb_search.fit(x_train_raw, y_train_raw)
             xgb_model = xgb_search.best_estimator_
-            self.tuning_summary["XGBoost"] = xgb_search.best_params_
+            self.tuning_summary["XGBoost"] = self._search_summary(xgb_search)
         else:
-            xgb_model = XGBClassifier(
-                n_estimators=180,
-                max_depth=5,
-                learning_rate=0.1,
-                eval_metric="logloss",
-                random_state=self.seed,
-                n_jobs=4,
+            xgb_model = self._oversampled(
+                XGBClassifier(
+                    n_estimators=180,
+                    max_depth=5,
+                    learning_rate=0.1,
+                    eval_metric="logloss",
+                    random_state=self.seed,
+                    n_jobs=4,
+                )
             )
-            xgb_model.fit(x_train_sup, y_train_sup)
+            xgb_model.fit(x_train_raw, y_train_raw)
         self.models["XGBoost"] = xgb_model
 
         # 3. Isolation Forest (unsupervised, trained on normal traffic only)
@@ -425,38 +453,45 @@ class AnomalyDetectionSuite:
             "final_train_loss": ae.loss_history[-1] if ae.loss_history else None,
         }
 
-        # Evaluate all four models on held-out test set
-        self.evaluations = {}
-
-        for name in ("RandomForest", "XGBoost"):
-            clf = self.models[name]
-            probs = clf.predict_proba(x_test)[:, 1]
-            preds = (probs >= 0.5).astype(int)
-            self.evaluations[name] = evaluate_predictions(name, y_test, preds, probs, 0.5, test_df)
-
-        iso_obj = self.models["IsolationForest"]
-        iso_scores = -iso_obj["model"].decision_function(x_test_scaled)
-        iso_preds = (iso_scores >= iso_obj["threshold"]).astype(int)
-        self.evaluations["IsolationForest"] = evaluate_predictions(
-            "IsolationForest", y_test, iso_preds, iso_scores, iso_obj["threshold"], test_df
-        )
-
-        ae_scores = ae.anomaly_score(x_test)
-        ae_preds = (ae_scores >= ae.threshold).astype(int)
-        self.evaluations["Autoencoder"] = evaluate_predictions(
-            "Autoencoder", y_test, ae_preds, ae_scores, ae.threshold, test_df
-        )
-
-        # Select best model by F1 then ROC-AUC
-        self.best_model_name = max(
-            self.evaluations.keys(),
-            key=lambda m: (self.evaluations[m].f1_score, self.evaluations[m].roc_auc),
-        )
+        # Model selection uses the validation split only. The test split is scored
+        # afterwards and never influences which model is reported as "best".
+        self.validation_evaluations = self.evaluate_models(val_df)
+        self.best_model_name = self.select_best_model(self.validation_evaluations)
+        self.evaluations = self.evaluate_models(test_df)
 
         if save_artifacts:
             self.save()
 
         return self.evaluations
+
+    def evaluate_models(self, df: pd.DataFrame) -> Dict[str, ModelEvaluation]:
+        """Score every trained model on one labelled split."""
+        y = df["label"].to_numpy(dtype=int)
+        x = self._subset_matrix(df)
+        iso = self.models["IsolationForest"]
+        ae: AutoencoderDetector = self.models["Autoencoder"]
+        scored = {
+            "RandomForest": (self.models["RandomForest"].predict_proba(x)[:, 1], 0.5),
+            "XGBoost": (self.models["XGBoost"].predict_proba(x)[:, 1], 0.5),
+            "IsolationForest": (-iso["model"].decision_function(self.scaler.transform(x)), iso["threshold"]),
+            "Autoencoder": (ae.anomaly_score(x), ae.threshold),
+        }
+        return {
+            name: evaluate_predictions(name, y, (scores >= thr).astype(int), scores, thr, df)
+            for name, (scores, thr) in scored.items()
+        }
+
+    @staticmethod
+    def select_best_model(validation_evaluations: Dict[str, ModelEvaluation]) -> str:
+        """Pick the model with the highest validation F1, breaking ties on PR-AUC, then ROC-AUC."""
+        return max(
+            validation_evaluations,
+            key=lambda m: (
+                validation_evaluations[m].f1_score,
+                validation_evaluations[m].pr_auc,
+                validation_evaluations[m].roc_auc,
+            ),
+        )
 
     def predict_with_model(self, model_name: str, df_or_x: pd.DataFrame | np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Return (binary_predictions, continuous_anomaly_scores_0_to_1) for a named model."""
@@ -519,9 +554,11 @@ class AnomalyDetectionSuite:
 
         report = {
             "best_model": self.best_model_name,
+            "best_model_selected_on": "validation split (F1, then PR-AUC, then ROC-AUC)",
             "selected_features": self.selected_features,
             "feature_importances_mi": self.feature_importances,
             "tuning_summary": self.tuning_summary,
+            "validation_evaluations": {k: v.to_dict() for k, v in self.validation_evaluations.items()},
             "evaluations": {k: v.to_dict() for k, v in self.evaluations.items()},
         }
         (RESULTS_DIR / "phase4_model_comparison.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

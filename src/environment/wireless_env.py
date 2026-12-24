@@ -37,6 +37,8 @@ class EnvironmentSimulationResult:
             "carrier_freq_ghz": float(self.config.carrier_freq_ghz),
             "bandwidth_mhz": float(self.config.bandwidth_mhz),
             "tx_power_dbm": float(self.config.tx_power_dbm),
+            "tx_gain_dbi": float(self.config.tx_gain_dbi),
+            "rx_gain_dbi": float(self.config.rx_gain_dbi),
             "distance_m": float(self.propagation.distance_m),
             "is_los": int(self.propagation.is_los),
             "num_obstacles": int(num_obstacles),

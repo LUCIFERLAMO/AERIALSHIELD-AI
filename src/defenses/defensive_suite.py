@@ -29,10 +29,27 @@ from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import RobustScaler
 from xgboost import XGBClassifier
 
-from src.adversarial_security.attacks import AdversarialSecurityEvaluator
+from src.adversarial_security.attacks import (
+    REPLAY_ATTACKS,
+    SPOOFABLE_FEATURES,
+    AdversarialSecurityEvaluator,
+    add_backdoor_trigger,
+    flip_abnormal_labels,
+    implant_backdoor,
+    query_evasion,
+    replay_telemetry,
+    spoof_telemetry,
+)
 from src.anomaly_detection.detector import AnomalyDetectionSuite, AutoencoderDetector
 from src.config import MODELS_DIR, RESULTS_DIR, SPEED_OF_LIGHT_MPS, ensure_project_dirs, set_global_seed
-from src.datasets.dataset_generator import OBSERVABLE_FEATURES
+from src.datasets.balancing import oversample_minority
+from src.datasets.dataset_generator import TELEMETRY_FEATURES, WirelessDatasetGenerator
+
+# The shield is adversarially trained on this spoof strength only; stronger spoofs are unseen.
+TRAINING_SPOOF_STRENGTH = 0.65
+# A scenario where at least this share of detected anomalies slips past the shield is a failure
+FAILURE_EVASION_RATE = 0.20
+EVALUATED_SPOOF_STRENGTHS = (0.75, 0.85, 0.95, 1.0)
 
 ROBUST_EXTRA_FEATURES: List[str] = [
     "excess_path_loss_db",
@@ -58,7 +75,9 @@ def _expected_ber_from_sinr(sinr_db: np.ndarray, bits_per_sym: np.ndarray) -> np
 def engineer_robust_features(df: pd.DataFrame) -> pd.DataFrame:
     """Compute robust, log-compressed, and physics-invariant features."""
     out = df.copy()
-    out["excess_path_loss_db"] = (out["tx_power_dbm"] + 4.0 - out["fspl_db"]) - out["rx_power_dbm"]
+    out["excess_path_loss_db"] = (
+        out["tx_power_dbm"] + out["tx_gain_dbi"] + out["rx_gain_dbi"] - out["fspl_db"] - out["rx_power_dbm"]
+    )
     expected_ber = _expected_ber_from_sinr(
         out["sinr_db"].to_numpy(dtype=np.float64),
         out["num_bits_per_symbol"].to_numpy(dtype=np.float64),
@@ -122,7 +141,6 @@ def sanitize_poisoned_training_data(
     y_train: np.ndarray,
     k_neighbors: int = 9,
     min_agree_ratio: float = 0.65,
-    seed: int = 42,
 ) -> Tuple[np.ndarray, np.ndarray, int]:
     """Mitigate label-flipping and trigger poisoning via k-NN label consensus + class-conditional outlier filter."""
     scaler = RobustScaler()
@@ -167,6 +185,9 @@ class DefensiveEvaluationResult:
     defended_recall: float
     baseline_evasion_rate: float
     defended_evasion_rate: float
+    baseline_fpr: float
+    defended_fpr: float
+    physics_flag_rate_on_attacked: float
     validation_flagged_rate: float
     low_confidence_escalated_rate: float
 
@@ -223,7 +244,7 @@ class DefensiveShield:
 
     def __init__(self, seed: int = 42) -> None:
         self.seed = seed
-        self.feature_columns: List[str] = list(OBSERVABLE_FEATURES) + ROBUST_EXTRA_FEATURES
+        self.feature_columns: List[str] = list(TELEMETRY_FEATURES) + ROBUST_EXTRA_FEATURES
         self.scaler = RobustScaler()
         self.rf_hardened: Optional[RandomForestClassifier] = None
         self.xgb_hardened: Optional[XGBClassifier] = None
@@ -239,12 +260,13 @@ class DefensiveShield:
         self,
         baseline_suite: AnomalyDetectionSuite,
         train_df: pd.DataFrame,
-        train_balanced_df: pd.DataFrame,
         val_df: pd.DataFrame,
     ) -> "DefensiveShield":
         """Train adversarially hardened models with robust engineered features."""
         set_global_seed(self.seed)
         adv_eval = AdversarialSecurityEvaluator(baseline_suite, seed=self.seed)
+        # Final fit on the training split only (no CV here), so balancing up front is safe
+        train_balanced_df = WirelessDatasetGenerator.balance_training_split(train_df, seed=self.seed)
 
         # Craft adversarial training samples in original feature space using baseline suite
         base_cols = baseline_suite.selected_features
@@ -254,7 +276,9 @@ class DefensiveShield:
 
         x_adv_surr = adv_eval._surrogate_fgsm_transfer("XGBoost", x_tr_base, x_tr_base, y_tr_base, epsilon=0.7)
         x_adv_bb = adv_eval._blackbox_coordinate_evasion("RandomForest", x_tr_base, y_tr_base, x_norm_ref, epsilon=0.7)
-        x_adv_spoof = adv_eval._telemetry_spoofing_attack(x_tr_base, y_tr_base, x_norm_ref, spoof_strength=0.65)
+        spoof_df = spoof_telemetry(
+            train_balanced_df, train_df[train_df["label"] == 0], strength=TRAINING_SPOOF_STRENGTH
+        )
 
         def _replace_cols(orig_df: pd.DataFrame, new_arr: np.ndarray) -> pd.DataFrame:
             copy_df = orig_df.copy()
@@ -267,7 +291,7 @@ class DefensiveShield:
             train_balanced_df.copy(),
             _replace_cols(train_balanced_df, x_adv_surr)[abn_mask],
             _replace_cols(train_balanced_df, x_adv_bb)[abn_mask],
-            _replace_cols(train_balanced_df, x_adv_spoof)[abn_mask],
+            spoof_df[abn_mask],
         ]
         aug_df = pd.concat(adv_frames, ignore_index=True)
         aug_feat_df = self._prepare_df(aug_df)
@@ -372,14 +396,38 @@ class DefensiveShield:
         uncertain_flags = np.abs(probs_guarded - 0.50) < confidence_margin
         return preds, probs_guarded, phys_flags, uncertain_flags
 
+    def craft_adaptive_query_attack(
+        self, df: pd.DataFrame, normal_df: pd.DataFrame, epsilon: float = 1.0, n_trials: int = 35
+    ) -> pd.DataFrame:
+        """Black-box attack on the shield's own score, limited to the spoofable measurements."""
+        cols = list(SPOOFABLE_FEATURES)
+        mask = (df["label"] == 1).to_numpy()
+        victims = df[mask]
+        ref = normal_df[cols].to_numpy(dtype=np.float64)
+        iqr = np.percentile(ref, 75, axis=0) - np.percentile(ref, 25, axis=0)
+        scales = np.where(iqr > 1e-6, iqr, np.maximum(ref.std(axis=0), 1e-6))
+
+        def _score(x: np.ndarray) -> np.ndarray:
+            return self.predict_with_safeguards(victims.assign(**{c: x[:, j] for j, c in enumerate(cols)}))[1]
+
+        out = df.copy()
+        out[cols] = out[cols].astype(np.float64)
+        out.loc[mask, cols] = query_evasion(
+            _score, victims[cols].to_numpy(dtype=np.float64), ref, scales, epsilon, n_trials, self.seed
+        )
+        return out
+
     def evaluate_against_attacks(
         self,
         baseline_suite: AnomalyDetectionSuite,
         train_df: pd.DataFrame,
-        train_balanced_df: pd.DataFrame,
+        val_df: pd.DataFrame,
         test_df: pd.DataFrame,
     ) -> Dict[str, Any]:
-        """Compare baseline vs defended system on clean, evasion, spoofing, and poisoning."""
+        """Compare baseline vs defended system on clean, evasion, spoofing, replay and poisoning.
+
+        Replayed telemetry is taken from validation normals, which no model was trained on.
+        """
         ensure_project_dirs()
         adv_eval = AdversarialSecurityEvaluator(baseline_suite, seed=self.seed)
         cols = baseline_suite.selected_features
@@ -397,100 +445,114 @@ class DefensiveShield:
                 out[c] = arr[:, j]
             return out
 
-        attack_scenarios = {
-            "Clean_Test": x_test,
-            "Surrogate_FGSM_eps1.0": adv_eval._surrogate_fgsm_transfer("XGBoost", x_train, x_test, y_test, epsilon=1.0),
-            "BlackBox_Query_eps1.0": adv_eval._blackbox_coordinate_evasion("RandomForest", x_test, y_test, x_norm_ref, epsilon=1.0),
-            "Telemetry_Spoof_0.75": adv_eval._telemetry_spoofing_attack(x_test, y_test, x_norm_ref, spoof_strength=0.75),
-            "AE_PGD_WhiteBox_eps1.0": adv_eval._ae_pgd_evasion(baseline_suite.models["Autoencoder"], x_test, y_test, epsilon=1.0),
-        }
-
         target_model = "XGBoost"
-        clean_base_pred, _ = baseline_suite.predict_with_model(target_model, x_test)
+        normal_train = train_df[train_df["label"] == 0]
+        x_query = adv_eval._blackbox_coordinate_evasion(target_model, x_test, y_test, x_norm_ref, epsilon=1.0)
+        # scenario -> (telemetry shown to both systems, undefended model)
+        scenarios: Dict[str, Tuple[pd.DataFrame, str]] = {
+            "Clean_Test": (test_df, target_model),
+            "Surrogate_FGSM_eps1.0": (
+                _df_with_perturbed(
+                    adv_eval._surrogate_fgsm_transfer(target_model, x_train, x_test, y_test, epsilon=1.0)
+                ),
+                target_model,
+            ),
+            "BlackBox_Query_eps1.0": (_df_with_perturbed(x_query), target_model),
+            "AE_PGD_WhiteBox_eps1.0": (
+                _df_with_perturbed(
+                    adv_eval._ae_pgd_evasion(baseline_suite.models["Autoencoder"], x_test, y_test, epsilon=1.0)
+                ),
+                "Autoencoder",
+            ),
+        }
+        for s in EVALUATED_SPOOF_STRENGTHS:
+            scenarios[f"Telemetry_Spoof_{s:.2f}"] = (spoof_telemetry(test_df, normal_train, s), target_model)
+        replay_pool = val_df[val_df["label"] == 0]
+        for name in REPLAY_ATTACKS:
+            scenarios[name] = (replay_telemetry(test_df, replay_pool, name, self.seed), target_model)
+
+        abnormal = y_test == 1
+        normal = ~abnormal
         clean_def_pred, _, _, _ = self.predict_with_safeguards(test_df)
 
-        comparisons: List[DefensiveEvaluationResult] = []
-        for scen_name, x_scen in attack_scenarios.items():
-            scen_df = _df_with_perturbed(x_scen)
+        def _compare(name: str, base_model: str, base_df: pd.DataFrame, def_df: pd.DataFrame):
+            base_clean, _ = baseline_suite.predict_with_model(base_model, x_test)
+            base_pred, _ = baseline_suite.predict_with_model(base_model, base_df[cols].to_numpy(dtype=np.float64))
+            def_pred, _, phys, uncertain = self.predict_with_safeguards(def_df)
 
-            # Baseline XGBoost (or Autoencoder for AE_PGD)
-            base_m = "Autoencoder" if "AE_PGD" in scen_name else target_model
-            b_clean_p, _ = baseline_suite.predict_with_model(base_m, x_test)
-            b_adv_p, _ = baseline_suite.predict_with_model(base_m, x_scen)
+            def _evasion(clean_pred: np.ndarray, adv_pred: np.ndarray) -> float:
+                detected = abnormal & (clean_pred == 1)
+                return float(np.mean(adv_pred[detected] == 0)) if np.any(detected) else 0.0
 
-            d_adv_p, d_probs, phys_f, unc_f = self.predict_with_safeguards(scen_df)
-
-            b_det = (y_test == 1) & (b_clean_p == 1)
-            b_evade = float(np.mean(b_adv_p[b_det] == 0)) if np.any(b_det) else 0.0
-
-            d_det = (y_test == 1) & (clean_def_pred == 1)
-            d_evade = float(np.mean(d_adv_p[d_det] == 0)) if np.any(d_det) else 0.0
-
-            comparisons.append(
-                DefensiveEvaluationResult(
-                    scenario=scen_name,
-                    target_attack=base_m,
-                    baseline_f1=float(f1_score(y_test, b_adv_p, zero_division=0)),
-                    defended_f1=float(f1_score(y_test, d_adv_p, zero_division=0)),
-                    baseline_recall=float(recall_score(y_test, b_adv_p, zero_division=0)),
-                    defended_recall=float(recall_score(y_test, d_adv_p, zero_division=0)),
-                    baseline_evasion_rate=b_evade,
-                    defended_evasion_rate=d_evade,
-                    validation_flagged_rate=float(np.mean(phys_f)),
-                    low_confidence_escalated_rate=float(np.mean(unc_f)),
-                )
+            return DefensiveEvaluationResult(
+                scenario=name,
+                target_attack=base_model,
+                baseline_f1=float(f1_score(y_test, base_pred, zero_division=0)),
+                defended_f1=float(f1_score(y_test, def_pred, zero_division=0)),
+                baseline_recall=float(recall_score(y_test, base_pred, zero_division=0)),
+                defended_recall=float(recall_score(y_test, def_pred, zero_division=0)),
+                baseline_evasion_rate=_evasion(base_clean, base_pred),
+                defended_evasion_rate=_evasion(clean_def_pred, def_pred),
+                baseline_fpr=float(np.mean(base_pred[normal])),
+                defended_fpr=float(np.mean(def_pred[normal])),
+                physics_flag_rate_on_attacked=float(np.mean(phys[abnormal])),
+                validation_flagged_rate=float(np.mean(phys)),
+                low_confidence_escalated_rate=float(np.mean(uncertain)),
             )
 
-        # Poisoning mitigation test at 30% targeted label flip + 15% backdoor trigger
-        rng = np.random.default_rng(self.seed)
-        x_tb = train_balanced_df[cols].to_numpy(dtype=np.float64)
-        y_tb = train_balanced_df["label"].to_numpy(dtype=int)
-        abn_idx = np.where(y_tb == 1)[0]
-        y_pois = y_tb.copy()
-        flip_idx = rng.choice(abn_idx, size=int(0.30 * len(abn_idx)), replace=False)
-        y_pois[flip_idx] = 0
-
-        undef_clf = XGBClassifier(n_estimators=150, max_depth=5, learning_rate=0.1, eval_metric="logloss", random_state=self.seed, n_jobs=4)
-        undef_clf.fit(x_tb, y_pois)
-        undef_f1 = float(f1_score(y_test, undef_clf.predict(x_test), zero_division=0))
-
-        x_san, y_san, removed = sanitize_poisoned_training_data(x_tb, y_pois, seed=self.seed)
-        san_clf = XGBClassifier(n_estimators=150, max_depth=5, learning_rate=0.1, eval_metric="logloss", random_state=self.seed, n_jobs=4)
-        san_clf.fit(x_san, y_san)
-        san_f1 = float(f1_score(y_test, san_clf.predict(x_test), zero_division=0))
-
-        # Backdoor trigger mitigation check (15% triggered poison)
-        x_bd = x_tb.copy()
-        y_bd = y_tb.copy()
-        bd_idx = rng.choice(abn_idx, size=int(0.15 * len(abn_idx)), replace=False)
-        trig_cols = [i for i, c in enumerate(cols) if c in ("rx_iq_kurtosis", "llr_min_abs")] or [0, 1]
-        for tc in trig_cols:
-            x_bd[bd_idx, tc] = x_bd[bd_idx, tc] + 3.5 * float(np.std(x_tb[:, tc]) + 1e-6)
-        y_bd[bd_idx] = 0
-
-        undef_bd = XGBClassifier(n_estimators=150, max_depth=5, learning_rate=0.1, eval_metric="logloss", random_state=self.seed, n_jobs=4)
-        undef_bd.fit(x_bd, y_bd)
-        x_test_trig = x_test[y_test == 1].copy()
-        for tc in trig_cols:
-            x_test_trig[:, tc] = x_test_trig[:, tc] + 3.5 * float(np.std(x_tb[:, tc]) + 1e-6)
-        undef_bd_bypass = float(np.mean(undef_bd.predict(x_test_trig) == 0))
-
-        x_bd_san, y_bd_san, removed_bd = sanitize_poisoned_training_data(x_bd, y_bd, seed=self.seed)
-        san_bd = XGBClassifier(n_estimators=150, max_depth=5, learning_rate=0.1, eval_metric="logloss", random_state=self.seed, n_jobs=4)
-        san_bd.fit(x_bd_san, y_bd_san)
-        san_bd_bypass = float(np.mean(san_bd.predict(x_test_trig) == 0))
-
-        # Drift monitor check on Telemetry Spoof scenario
-        spoof_feat = self._prepare_df(_df_with_perturbed(attack_scenarios["Telemetry_Spoof_0.75"]))
-        _, spoof_probs, _, _ = self.predict_with_safeguards(spoof_feat)
-        drift_report = self.monitor.check_drift(
-            spoof_feat[self.feature_columns].to_numpy(dtype=np.float64), spoof_probs
+        comparisons = [_compare(name, model, df, df) for name, (df, model) in scenarios.items()]
+        # Adaptive attacker: queries the shield itself instead of transferring from the baseline
+        comparisons.append(
+            _compare(
+                "Adaptive_Query_eps1.0",
+                target_model,
+                _df_with_perturbed(x_query),
+                self.craft_adaptive_query_attack(test_df, normal_train, epsilon=1.0),
+            )
         )
+
+        # Poisoning mitigation: poison raw rows, optionally sanitize, then oversample and fit
+        rng = np.random.default_rng(self.seed)
+
+        def _fit_xgb(x: np.ndarray, y: np.ndarray) -> XGBClassifier:
+            clf = XGBClassifier(
+                n_estimators=150, max_depth=5, learning_rate=0.1, eval_metric="logloss",
+                random_state=self.seed, n_jobs=4,
+            )
+            return clf.fit(*oversample_minority(x, y, cols, self.seed))
+
+        def _test_f1(clf: XGBClassifier) -> float:
+            return float(f1_score(y_test, clf.predict(x_test), zero_division=0))
+
+        clean_f1 = _test_f1(_fit_xgb(x_train, y_train))
+        x_clean_san, y_clean_san, removed_clean = sanitize_poisoned_training_data(x_train, y_train)
+        clean_san_f1 = _test_f1(_fit_xgb(x_clean_san, y_clean_san))
+
+        y_pois = flip_abnormal_labels(y_train, 0.30, rng)
+        undef_f1 = _test_f1(_fit_xgb(x_train, y_pois))
+        x_san, y_san, removed = sanitize_poisoned_training_data(x_train, y_pois)
+        san_f1 = _test_f1(_fit_xgb(x_san, y_san))
+
+        x_bd, y_bd = implant_backdoor(x_train, y_train, 0.15, cols, rng)
+        x_test_trig = add_backdoor_trigger(x_test[y_test == 1], cols, np.std(x_train, axis=0))
+        undef_bd_bypass = float(np.mean(_fit_xgb(x_bd, y_bd).predict(x_test_trig) == 0))
+        x_bd_san, y_bd_san, removed_bd = sanitize_poisoned_training_data(x_bd, y_bd)
+        san_bd_bypass = float(np.mean(_fit_xgb(x_bd_san, y_bd_san).predict(x_test_trig) == 0))
+
+        # Batch-level drift monitoring; the clean test set is the false-alarm control
+        drift = {}
+        for name, (df, _) in scenarios.items():
+            feats = self._prepare_df(df)
+            _, probs, _, _ = self.predict_with_safeguards(df)
+            drift[name] = self.monitor.check_drift(feats[self.feature_columns].to_numpy(dtype=np.float64), probs)
 
         report = {
             "evasion_defense_comparison": [c.to_dict() for c in comparisons],
             "poisoning_mitigation": {
                 "poison_rate": 0.30,
+                "unpoisoned_f1": clean_f1,
+                "unpoisoned_sanitized_f1": clean_san_f1,
+                "unpoisoned_samples_removed": removed_clean,
                 "samples_removed_by_sanitizer": removed,
                 "undefended_poisoned_f1": undef_f1,
                 "sanitized_defended_f1": san_f1,
@@ -500,7 +562,10 @@ class DefensiveShield:
                 "undefended_backdoor_bypass": undef_bd_bypass,
                 "sanitized_backdoor_bypass": san_bd_bypass,
             },
-            "drift_monitoring_on_spoof": drift_report,
+            "defense_failures": [
+                c.scenario for c in comparisons if c.defended_evasion_rate >= FAILURE_EVASION_RATE
+            ],
+            "drift_monitoring": drift,
         }
         (RESULTS_DIR / "phase6_defense_results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         self.save()

@@ -38,10 +38,15 @@ from src.dashboard.charts import (
     make_distance_sweep_figure,
     make_llr_histogram,
 )
-from src.datasets import OBSERVABLE_FEATURES, WirelessDatasetGenerator
+from src.datasets import TELEMETRY_FEATURES, WirelessDatasetGenerator
 from src.defenses import DefensiveShield, validate_physical_inputs
 from src.environment import WirelessEnvironmentSimulator
-from src.evaluation.experiments import append_experiment_record, load_experiment_history
+from src.evaluation.experiments import (
+    append_experiment_record,
+    load_experiment_history,
+    retrain_security_stack,
+)
+from src.evaluation.visualization import generate_model_figures
 from src.propagation import MATERIAL_ATTENUATION_DB
 
 st.set_page_config(
@@ -227,6 +232,12 @@ def main() -> None:
             if suite is not None:
                 st.markdown("### 🛡️ Live AI Anomaly Detection Verdict")
                 row_df = WirelessDatasetGenerator.preprocess_dataframe(pd.DataFrame([feat_dict]))
+                out_of_range = suite.coverage.check(row_df)[0]
+                if out_of_range:
+                    st.warning(
+                        "**Out of training range.** The detectors never saw a link like this, so the verdicts "
+                        "below are extrapolation and may be false alarms: " + "; ".join(out_of_range)
+                    )
                 det_rows = []
                 for m_name in suite.models:
                     p, prob = suite.predict_with_model(m_name, row_df)
@@ -272,13 +283,14 @@ def main() -> None:
                     artifacts.statistics["anomaly_type_counts"],
                     "Generated via dashboard",
                 )
+                st.session_state["models_stale"] = True
 
         ds_stats = load_json_if_exists(RESULTS_DIR / "dataset_statistics.json")
         if ds_stats:
             s1, s2, s3 = st.columns(3)
             s1.metric("Total Samples", ds_stats["total_samples"])
-            s2.metric("Observable Features", ds_stats["num_features"])
-            s3.metric("Train / Val / Test", f"{ds_stats['splits']['train_raw']} / {ds_stats['splits']['val']} / {ds_stats['splits']['test']}")
+            s2.metric("Telemetry Features", ds_stats["num_features"])
+            s3.metric("Train / Val / Test", f"{ds_stats['splits']['train']} / {ds_stats['splits']['val']} / {ds_stats['splits']['test']}")
 
             st.markdown("**Anomaly Class Breakdown**")
             cnt_df = pd.DataFrame(
@@ -290,25 +302,29 @@ def main() -> None:
             if train_pq.exists():
                 sample_df = pd.read_parquet(train_pq).head(300)
                 st.markdown("**Sample Telemetry Preview**")
-                st.dataframe(sample_df[OBSERVABLE_FEATURES[:10] + ["label", "anomaly_type"]].head(25), width="stretch")
+                st.dataframe(sample_df[TELEMETRY_FEATURES[:10] + ["label", "anomaly_type"]].head(25), width="stretch")
 
     # =========================================================================
     # TAB 3: AI Anomaly Detection & Performance Metrics
     # =========================================================================
     with tabs[2]:
         st.subheader("Phase 4 — Model Training, Evaluation & Comparison")
-        if st.button("🧠 Retrain All Phase 4 Models on Current Dataset"):
-            train_df = pd.read_parquet(DATA_PROCESSED_DIR / "wireless_dataset_train.parquet")
-            train_bal_df = pd.read_parquet(DATA_PROCESSED_DIR / "wireless_dataset_train_balanced.parquet")
-            val_df = pd.read_parquet(DATA_PROCESSED_DIR / "wireless_dataset_val.parquet")
-            test_df = pd.read_parquet(DATA_PROCESSED_DIR / "wireless_dataset_test.parquet")
-            with st.spinner("Training Random Forest, XGBoost, Isolation Forest, Autoencoder & DefensiveShield..."):
-                new_suite = AnomalyDetectionSuite(seed=42)
-                new_suite.fit_and_evaluate(train_df, val_df, test_df, train_balanced_df=train_bal_df)
-                new_shield = DefensiveShield(seed=42).fit(new_suite, train_df, train_bal_df, val_df)
-                new_shield.evaluate_against_attacks(new_suite, train_df, train_bal_df, test_df)
-                st.cache_resource.clear()
-                st.success(f"Models & DefensiveShield retrained! Best model: {new_suite.best_model_name}")
+        if st.button("🧠 Retrain Models & Regenerate Phase 4–6 Results"):
+            with st.spinner("Retraining all models and rerunning Phases 4, 5 and 6 (takes several minutes)..."):
+                stack = retrain_security_stack(seed=42)
+                generate_model_figures()
+            st.cache_resource.clear()
+            for stale in ("live_adv_df", "models_stale"):
+                st.session_state.pop(stale, None)
+            st.session_state["retrain_message"] = (
+                "Models, DefensiveShield and all Phase 4, 5 and 6 results regenerated. "
+                f"Best model on validation: {stack['suite'].best_model_name}"
+            )
+            st.rerun()  # reload the cached models everywhere on the page
+        if "retrain_message" in st.session_state:
+            st.success(st.session_state.pop("retrain_message"))
+        if st.session_state.get("models_stale"):
+            st.warning("The dataset changed after these models were trained. Retrain to update the results.")
 
         p4 = load_json_if_exists(RESULTS_DIR / "phase4_model_comparison.json")
         if p4:
@@ -335,6 +351,30 @@ def main() -> None:
                 sel_m = st.selectbox("Inspect Confusion Matrix", list(p4["evaluations"].keys()))
                 st.plotly_chart(make_confusion_matrix_figure(p4["evaluations"][sel_m]), width="stretch")
 
+            st.caption(
+                f"Table shows held-out test metrics. Best model **{p4['best_model']}** was chosen on validation F1."
+            )
+            ablation = load_json_if_exists(RESULTS_DIR / "feature_ablation.json")
+            if ablation:
+                st.markdown("**Detection without simulator ground truth**")
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "Feature set": name,
+                                "Features": len(r["features"]),
+                                "Best model": r["best_model"],
+                                "F1": r["best_model_test"]["f1_score"],
+                                "Recall": r["best_model_test"]["recall"],
+                                "ROC-AUC": r["best_model_test"]["roc_auc"],
+                                "False-positive rate": r["best_model_test"]["fpr"],
+                            }
+                            for name, r in ablation.items()
+                        ]
+                    ),
+                    width="stretch",
+                )
+
             mi = p4.get("feature_importances_mi", {})
             if mi:
                 mi_df = pd.DataFrame([{"Feature": k, "MI_Score": v} for k, v in sorted(mi.items(), key=lambda t: t[1], reverse=True)[:12]])
@@ -356,7 +396,13 @@ def main() -> None:
                 test_df = pd.read_parquet(DATA_PROCESSED_DIR / "wireless_dataset_test.parquet")
                 with st.spinner("Crafting FGSM, PGD, Black-Box Query, and Telemetry Spoofing attacks..."):
                     adv_eval = AdversarialSecurityEvaluator(suite, seed=42)
-                    ev_res = adv_eval.run_evasion_suite(train_df, test_df, epsilons=(float(atk_eps),))
+                    ev_res = adv_eval.run_evasion_suite(
+                        train_df,
+                        test_df,
+                        epsilons=(float(atk_eps),),
+                        spoof_strengths=(min(float(atk_eps), 1.0),),
+                        replay_pool=pd.read_parquet(DATA_PROCESSED_DIR / "wireless_dataset_val.parquet"),
+                    )
                     st.session_state["live_adv_df"] = pd.DataFrame([r.to_dict() for r in ev_res])
                     append_experiment_record(
                         "adversarial_evasion",
@@ -377,7 +423,7 @@ def main() -> None:
             with col1:
                 st.plotly_chart(
                     px.line(
-                        ev_df,
+                        ev_df[ev_df["epsilon"].notna()],
                         x="epsilon",
                         y="evasion_success_rate",
                         color="target_model",
@@ -412,6 +458,11 @@ def main() -> None:
         if p6:
             def_df = pd.DataFrame(p6["evasion_defense_comparison"])
             st.dataframe(def_df, width="stretch")
+            if p6["defense_failures"]:
+                st.warning(
+                    "The shield does not hold against: **" + ", ".join(p6["defense_failures"]) + "** "
+                    "(20% or more of the detected anomalies get past it)."
+                )
 
             melted_d = def_df.melt(
                 id_vars="scenario",
@@ -436,7 +487,8 @@ def main() -> None:
             d1, d2, d3 = st.columns(3)
             d1.metric("Label-Flip F1 (Undefended -> Sanitized)", f"{pm['undefended_poisoned_f1']:.3f} -> {pm['sanitized_defended_f1']:.3f}")
             d2.metric("Backdoor Bypass (Undefended -> Sanitized)", f"{pm['undefended_backdoor_bypass']*100:.1f}% -> {pm['sanitized_backdoor_bypass']*100:.1f}%")
-            d3.metric("Spoof Drift Alert (PSI)", f"{p6['drift_monitoring_on_spoof']['max_feature_psi']:.2f} (Alert={p6['drift_monitoring_on_spoof']['drift_alert']})")
+            alerts = [name for name, d in p6["drift_monitoring"].items() if d["drift_alert"] and name != "Clean_Test"]
+            d3.metric("Batch Drift Alerts", f"{len(alerts)} of {len(p6['drift_monitoring']) - 1} attacks")
 
         st.markdown("**Interactive Physical Input Validation Tester**")
         sample_source = st.session_state.get("last_feat_dict")

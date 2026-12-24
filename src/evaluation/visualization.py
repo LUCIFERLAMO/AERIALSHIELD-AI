@@ -146,19 +146,19 @@ def plot_phase5_adversarial(phase5_json: Dict, out_path: Path | None = None) -> 
     ev_df = pd.DataFrame(phase5_json["evasion_results"])
     po_df = pd.DataFrame(phase5_json["poisoning_results"])
 
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
-    sub_ev = ev_df[ev_df["epsilon"] >= 0.45].copy()
-    sub_ev["attack_label"] = sub_ev["attack_name"] + " (eps=" + sub_ev["epsilon"].astype(str) + ")"
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5.5))
     sns.barplot(
-        data=sub_ev[sub_ev["epsilon"] == sub_ev["epsilon"].max()],
+        data=ev_df[(ev_df["epsilon"] == ev_df["epsilon"].max()) | ev_df["epsilon"].isna()],
         x="target_model",
         y="evasion_success_rate",
         hue="attack_name",
         ax=axes[0],
     )
     axes[0].set_ylim(0, 1.05)
-    axes[0].set_title("Phase 5: Evasion Success Rate at High Perturbation Budget")
+    axes[0].set_title("Phase 5: Evasion Success Rate (eps = spoof strength = 1.0, and replay)")
     axes[0].set_ylabel("Evasion Success Rate")
+    axes[0].set_xlabel("")
+    axes[0].legend(title=None, loc="upper center", bbox_to_anchor=(0.5, -0.08), ncol=4, fontsize=9)
 
     sns.lineplot(
         data=po_df,
@@ -184,45 +184,80 @@ def plot_phase5_adversarial(phase5_json: Dict, out_path: Path | None = None) -> 
 def plot_phase6_defenses(phase6_json: Dict, out_path: Path | None = None) -> Path:
     ensure_project_dirs()
     df = pd.DataFrame(phase6_json["evasion_defense_comparison"])
-    fig, axes = plt.subplots(1, 2, figsize=(13.5, 5))
-
-    f1_melt = df.melt(
-        id_vars="scenario",
-        value_vars=["baseline_f1", "defended_f1"],
-        var_name="state",
-        value_name="F1",
+    fig, axes = plt.subplots(1, 2, figsize=(14, 7), sharey=True)
+    panels = (
+        (axes[0], "f1", "F1-score (higher is better)"),
+        (axes[1], "evasion_rate", "Evasion rate (lower is better)"),
     )
-    sns.barplot(data=f1_melt, x="scenario", y="F1", hue="state", ax=axes[0], palette=["#d62728", "#2ca02c"])
-    axes[0].set_ylim(0, 1.08)
-    axes[0].set_title("Phase 6: F1-Score Before vs After Defense")
-    axes[0].tick_params(axis="x", rotation=20)
-
-    ev_melt = df[df["scenario"] != "Clean_Test"].melt(
-        id_vars="scenario",
-        value_vars=["baseline_evasion_rate", "defended_evasion_rate"],
-        var_name="state",
-        value_name="Evasion Rate",
-    )
-    sns.barplot(data=ev_melt, x="scenario", y="Evasion Rate", hue="state", ax=axes[1], palette=["#ff7f0e", "#1f77b4"])
-    axes[1].set_ylim(0, 1.08)
-    axes[1].set_title("Phase 6: Attack Evasion Rate Reduction")
-    axes[1].tick_params(axis="x", rotation=20)
+    for ax, metric, title in panels:
+        melted = df.melt(
+            id_vars="scenario",
+            value_vars=[f"baseline_{metric}", f"defended_{metric}"],
+            var_name="system",
+            value_name=metric,
+        )
+        melted["system"] = melted["system"].map(
+            {f"baseline_{metric}": "Undefended", f"defended_{metric}": "DefensiveShield"}
+        )
+        sns.barplot(data=melted, y="scenario", x=metric, hue="system", ax=ax, palette=["#ff7f0e", "#1f77b4"])
+        ax.set_xlim(0, 1.12)
+        for bars in ax.containers:
+            ax.bar_label(bars, fmt="%.2f", fontsize=8, padding=2)
+        ax.set_title(f"Phase 6: {title}")
+        ax.set_xlabel("")
+        ax.set_ylabel("")
+        ax.get_legend().remove()
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=2, bbox_to_anchor=(0.5, -0.04))
 
     fig.tight_layout()
     target = out_path or (FIGURES_DIR / "phase6_defense_comparison.png")
+    fig.savefig(target, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    return target
+
+
+def plot_feature_ablation(report: Dict, out_path: Path | None = None) -> Path:
+    """Test F1 (with 95% interval) and ROC-AUC per feature set."""
+    ensure_project_dirs()
+    names = list(report)
+    best = [report[n]["best_model_test"] for n in names]
+    f1 = np.array([b["f1_score"] for b in best])
+    ci = np.array([b["f1_ci95"] for b in best])
+    err = np.clip(np.vstack([f1 - ci[:, 0], ci[:, 1] - f1]), 0.0, None)
+    pos = np.arange(len(names))
+
+    fig, ax = plt.subplots(figsize=(9, 5))
+    ax.bar(pos - 0.2, f1, 0.4, yerr=err, capsize=4, color="#1f77b4", label="F1 (95% interval)")
+    ax.bar(pos + 0.2, [b["roc_auc"] for b in best], 0.4, color="#9ecae1", label="ROC-AUC")
+    ax.axhline(0.5, color="grey", linestyle="--", linewidth=1, label="ROC-AUC of a random guess")
+    ax.set_xticks(pos, [f"{n}\n({len(report[n]['features'])} features)" for n in names])
+    ax.set_ylim(0, 1.08)
+    ax.set_title("Detection without simulator ground truth (best model by validation F1)")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=3)
+    fig.tight_layout()
+    target = out_path or (FIGURES_DIR / "feature_ablation.png")
     fig.savefig(target, dpi=180)
     plt.close(fig)
     return target
 
 
-def generate_all_figures(phy_rows: List[Dict], env_df: pd.DataFrame) -> List[Path]:
-    """Generate and save all Phase 1-6 figures from live simulation outputs & JSON artifacts."""
-    paths = [
-        plot_phase1_ber_curves(phy_rows),
-        plot_phase2_environment(env_df),
+def generate_model_figures() -> List[Path]:
+    """Redraw every figure that depends on the dataset or the trained models."""
+
+    def _load(name: str) -> Dict:
+        return json.loads((RESULTS_DIR / name).read_text(encoding="utf-8"))
+
+    return [
         plot_phase3_dataset_eda(pd.read_parquet(DATA_PROCESSED_DIR / "wireless_dataset_train.parquet")),
-        plot_phase4_models(json.loads((RESULTS_DIR / "phase4_model_comparison.json").read_text(encoding="utf-8"))),
-        plot_phase5_adversarial(json.loads((RESULTS_DIR / "phase5_adversarial_results.json").read_text(encoding="utf-8"))),
-        plot_phase6_defenses(json.loads((RESULTS_DIR / "phase6_defense_results.json").read_text(encoding="utf-8"))),
+        plot_phase4_models(_load("phase4_model_comparison.json")),
+        plot_phase5_adversarial(_load("phase5_adversarial_results.json")),
+        plot_phase6_defenses(_load("phase6_defense_results.json")),
+        plot_feature_ablation(_load("feature_ablation.json")),
     ]
+
+
+def generate_all_figures(phy_rows: List[Dict], env_df: pd.DataFrame) -> List[Path]:
+    """Generate and save all figures from live simulation outputs & JSON artifacts."""
+    paths = [plot_phase1_ber_curves(phy_rows), plot_phase2_environment(env_df), *generate_model_figures()]
     return paths

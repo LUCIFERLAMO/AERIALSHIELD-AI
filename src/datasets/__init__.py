@@ -2,14 +2,18 @@
 
 from .dataset_generator import (
     ANOMALY_TYPES,
-    OBSERVABLE_FEATURES,
+    FEATURE_PROVENANCE,
+    TELEMETRY_FEATURES,
     DatasetArtifacts,
     WirelessDatasetGenerator,
+    features_from,
 )
 
 __all__ = [
     "ANOMALY_TYPES",
-    "OBSERVABLE_FEATURES",
+    "TELEMETRY_FEATURES",
     "DatasetArtifacts",
+    "FEATURE_PROVENANCE",
     "WirelessDatasetGenerator",
+    "features_from",
 ]
