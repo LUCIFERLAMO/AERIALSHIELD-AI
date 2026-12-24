@@ -1,0 +1,28 @@
+name: Feature or research idea
+description: Suggest a new model, attack, defense, channel, chart or improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is missing or could be better?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: A rough idea is fine. Link papers or standards if they help.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: How would we know it works?
+      description: For example, a metric that should improve, or a test that should pass.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Would you like to work on it?
+      options:
+        - label: I would like to try this myself

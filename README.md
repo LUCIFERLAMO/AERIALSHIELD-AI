@@ -162,6 +162,8 @@ The physics checks catch impossible telemetry, but they flagged **0%** of spoofe
 
 ### Option 2: Command Line (PowerShell)
 
+On Linux, use the setup steps in [CONTRIBUTING.md](CONTRIBUTING.md#set-up-the-project), then run the commands below with `.venv/bin/python` in place of `.\.venv\Scripts\python.exe`.
+
 1. **First-time setup** (Python 3.12 or newer):
    ```powershell
    python -m venv .venv
