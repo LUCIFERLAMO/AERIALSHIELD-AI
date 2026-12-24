@@ -1,0 +1,160 @@
+{
+  "best_model": "RandomForest",
+  "selected_features": [
+    "snr_minus_sinr_db",
+    "llr_mean_abs",
+    "rx_power_norm",
+    "sinr_db",
+    "rssi_minus_rx_power_db",
+    "evm_pct",
+    "llr_std_abs",
+    "rx_amp_std",
+    "llr_low_conf_ratio",
+    "ber",
+    "ser",
+    "llr_min_abs",
+    "rx_iq_kurtosis",
+    "rssi_dbm",
+    "rx_power_dbm",
+    "snr_db",
+    "distance_m",
+    "tx_power_dbm",
+    "fspl_db",
+    "bandwidth_mhz"
+  ],
+  "feature_importances_mi": {
+    "snr_minus_sinr_db": 0.38965264904517727,
+    "llr_mean_abs": 0.3861333090894177,
+    "rx_power_norm": 0.37890547921193174,
+    "sinr_db": 0.37843722758579723,
+    "rssi_minus_rx_power_db": 0.37742015586390165,
+    "evm_pct": 0.3768403886663585,
+    "llr_std_abs": 0.37657507913914356,
+    "rx_amp_std": 0.370012952412178,
+    "llr_low_conf_ratio": 0.3660956958221402,
+    "ber": 0.35529101277315456,
+    "ser": 0.3464346163329477,
+    "llr_min_abs": 0.3312142529532076,
+    "rx_iq_kurtosis": 0.3086505714154639,
+    "rssi_dbm": 0.21316291409112154,
+    "rx_power_dbm": 0.1282858333991037,
+    "snr_db": 0.11532107032029182,
+    "distance_m": 0.06684496724013389,
+    "tx_power_dbm": 0.035555539327015495,
+    "fspl_db": 0.02164104424311808,
+    "bandwidth_mhz": 0.005424652097067106,
+    "carrier_freq_ghz": 0.0,
+    "num_bits_per_symbol": 0.0,
+    "thermal_noise_dbm": 0.0
+  },
+  "tuning_summary": {
+    "RandomForest": {
+      "n_estimators": 200,
+      "min_samples_split": 5,
+      "min_samples_leaf": 1,
+      "max_depth": 8
+    },
+    "XGBoost": {
+      "subsample": 0.8,
+      "n_estimators": 100,
+      "max_depth": 7,
+      "learning_rate": 0.1,
+      "colsample_bytree": 0.8
+    },
+    "IsolationForest": {
+      "contamination": 0.03,
+      "threshold": 0.022587347982670262
+    },
+    "Autoencoder": {
+      "latent_dim": 6,
+      "threshold": 1.4593654100571647,
+      "final_train_loss": 0.2075101905777341
+    }
+  },
+  "evaluations": {
+    "RandomForest": {
+      "model_name": "RandomForest",
+      "accuracy": 1.0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1_score": 1.0,
+      "roc_auc": 1.0,
+      "pr_auc": 1.0,
+      "tn": 225,
+      "fp": 0,
+      "fn": 0,
+      "tp": 75,
+      "fpr": 0.0,
+      "fnr": 0.0,
+      "threshold": 0.5,
+      "fn_by_anomaly_type": {},
+      "fp_mean_sinr_db": null,
+      "fp_mean_ber": null
+    },
+    "XGBoost": {
+      "model_name": "XGBoost",
+      "accuracy": 0.9933333333333333,
+      "precision": 0.974025974025974,
+      "recall": 1.0,
+      "f1_score": 0.9868421052631579,
+      "roc_auc": 1.0,
+      "pr_auc": 1.0,
+      "tn": 223,
+      "fp": 2,
+      "fn": 0,
+      "tp": 75,
+      "fpr": 0.008888888888888889,
+      "fnr": 0.0,
+      "threshold": 0.5,
+      "fn_by_anomaly_type": {},
+      "fp_mean_sinr_db": -9.493946950858362,
+      "fp_mean_ber": 0.4222412109375
+    },
+    "IsolationForest": {
+      "model_name": "IsolationForest",
+      "accuracy": 0.9266666666666666,
+      "precision": 0.8955223880597015,
+      "recall": 0.8,
+      "f1_score": 0.8450704225352113,
+      "roc_auc": 0.9783703703703703,
+      "pr_auc": 0.9207035378242789,
+      "tn": 218,
+      "fp": 7,
+      "fn": 15,
+      "tp": 60,
+      "fpr": 0.03111111111111111,
+      "fnr": 0.2,
+      "threshold": 0.022587347982670262,
+      "fn_by_anomaly_type": {
+        "pulsed_jamming": 6,
+        "barrage_jamming": 5,
+        "cochannel_interference": 4
+      },
+      "fp_mean_sinr_db": -8.131197029417839,
+      "fp_mean_ber": 0.3715122767857143
+    },
+    "Autoencoder": {
+      "model_name": "Autoencoder",
+      "accuracy": 0.91,
+      "precision": 0.7608695652173914,
+      "recall": 0.9333333333333333,
+      "f1_score": 0.8383233532934131,
+      "roc_auc": 0.9766518518518519,
+      "pr_auc": 0.945620838565354,
+      "tn": 203,
+      "fp": 22,
+      "fn": 5,
+      "tp": 70,
+      "fpr": 0.09777777777777778,
+      "fnr": 0.06666666666666667,
+      "threshold": 1.4593654100571647,
+      "fn_by_anomaly_type": {
+        "barrage_jamming": 2,
+        "pulsed_jamming": 2,
+        "cochannel_interference": 1
+      },
+      "fp_mean_sinr_db": 1.52909287159963,
+      "fp_mean_ber": 0.2183911872632576
+    }
+  }
+}
