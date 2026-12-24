@@ -1,0 +1,51 @@
+name: Bug report
+description: Something crashes, looks wrong, or gives a result you did not expect
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Say what you expected and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The command you ran, or the dashboard settings you used. Include the seed if you changed it.
+      placeholder: |
+        1. python main.py --mode dashboard
+        2. Set the distance to ...
+        3. Click ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error message
+      description: Paste the full error, if there is one. Remove anything private first.
+      render: text
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part?
+      options:
+        - Setup or installation
+        - Radio simulation (phases 1 and 2)
+        - Dataset (phase 3)
+        - Detection models (phase 4)
+        - Attacks (phase 5)
+        - Defense (phase 6)
+        - Dashboard (phase 7)
+        - Documentation
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system and Python version
+      placeholder: Ubuntu 24.04, Python 3.12
+    validations:
+      required: true
