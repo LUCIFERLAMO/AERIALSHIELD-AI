@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from src.adversarial_security import AdversarialSecurityEvaluator
-from src.anomaly_detection import AnomalyDetectionSuite
+from src.anomaly_detection import AnomalyDetectionSuite, ModelEvaluation
 from src.datasets import WirelessDatasetGenerator
 from src.defenses import (
     DefensiveShield,
@@ -24,9 +24,10 @@ def test_ml_security_and_defense_pipeline_compact() -> None:
 
     suite = AnomalyDetectionSuite(seed=77)
     evals = suite.fit_and_evaluate(
-        train_df, val_df, test_df, train_balanced_df=train_bal, tune_hyperparams=False, save_artifacts=False
+        train_df, val_df, test_df, tune_hyperparams=False, save_artifacts=False
     )
     assert set(evals.keys()) == {"RandomForest", "XGBoost", "IsolationForest", "Autoencoder"}
+    assert suite.best_model_name == suite.select_best_model(suite.validation_evaluations)
     assert evals[suite.best_model_name].f1_score >= 0.75
 
     # Phase 5 evasion check
@@ -57,7 +58,22 @@ def test_ml_security_and_defense_pipeline_compact() -> None:
     assert removed > 0
 
     # DefensiveShield end-to-end
-    shield = DefensiveShield(seed=77).fit(suite, train_df, train_bal, val_df)
+    shield = DefensiveShield(seed=77).fit(suite, train_df, val_df)
     preds, probs, _, _ = shield.predict_with_safeguards(test_df)
     assert len(preds) == len(test_df)
     assert np.all((probs >= 0.0) & (probs <= 1.0))
+
+
+def _evaluation(name: str, f1: float, pr_auc: float = 0.9, roc_auc: float = 0.9) -> ModelEvaluation:
+    return ModelEvaluation(
+        model_name=name, accuracy=f1, precision=f1, recall=f1, f1_score=f1, roc_auc=roc_auc, pr_auc=pr_auc,
+        tn=0, fp=0, fn=0, tp=0, fpr=0.0, fnr=0.0, threshold=0.5,
+        fn_by_anomaly_type={}, fp_mean_sinr_db=None, fp_mean_ber=None,
+    )
+
+
+def test_best_model_is_chosen_on_validation_metrics() -> None:
+    val = {"A": _evaluation("A", 0.90), "B": _evaluation("B", 0.80)}
+    assert AnomalyDetectionSuite.select_best_model(val) == "A"
+    tied = {"A": _evaluation("A", 0.90, pr_auc=0.91), "B": _evaluation("B", 0.90, pr_auc=0.95)}
+    assert AnomalyDetectionSuite.select_best_model(tied) == "B"

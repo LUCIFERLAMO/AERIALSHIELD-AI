@@ -1,16 +1,21 @@
-# AerialShield AI Dependencies (Python >=3.11, CPU-compatible)
-sionna>=2.2.1,<3.0.0
-torch>=2.9.1
-numpy>=2.2.6
-scipy>=1.15.3
-pandas>=2.2.0
-pyarrow>=18.0.0
-scikit-learn>=1.6.0
-xgboost>=2.1.0
-joblib>=1.4.0
-matplotlib>=3.10.0
-seaborn>=0.13.2
-plotly>=5.24.0
-streamlit>=1.40.0
-pyyaml>=6.0.0
-pytest>=8.3.0
+# AerialShield AI: pinned dependencies (Python >= 3.12, CPU-only).
+# These exact versions produced the committed models and results. The saved
+# .joblib models are only guaranteed to load with the pinned scikit-learn/xgboost.
+#
+# Install the CPU build of torch first:
+#   pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
+sionna==2.2.1
+torch==2.16.0
+numpy==2.5.5
+scipy==1.18.1
+pandas==3.1.2
+pyarrow==26.0.1
+scikit-learn==1.10.0
+imbalanced-learn==0.14.2
+xgboost==3.5.0
+joblib==1.6.0
+matplotlib==3.11.2
+seaborn==0.13.2
+plotly==7.3.0
+streamlit==1.69.0
+pytest==9.2.0

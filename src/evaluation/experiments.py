@@ -24,6 +24,8 @@ from src.config import (
 from src.datasets import WirelessDatasetGenerator
 from src.defenses import DefensiveShield
 from src.environment import WirelessEnvironmentSimulator
+from src.evaluation.ablation import run_feature_ablation
+from src.evaluation.clean_links import run_clean_link_check
 from src.evaluation.visualization import generate_all_figures
 
 HISTORY_FILE = EXPERIMENTS_DIR / "experiment_history.jsonl"
@@ -109,6 +111,34 @@ def run_phase1_and_phase2_benchmarks(seed: int = 42) -> tuple[list[dict], pd.Dat
     return phy_rows, env_df
 
 
+def retrain_security_stack(seed: int = 42, tune_hyperparams: bool = True) -> Dict[str, Any]:
+    """Retrain on the saved dataset and regenerate every result that depends on the models.
+
+    The CLI pipeline and the dashboard's retrain button both call this, so the Phase 4, 5
+    and 6 reports always describe the same models.
+    """
+    train_df, val_df, test_df = (
+        pd.read_parquet(DATA_PROCESSED_DIR / f"wireless_dataset_{split}.parquet") for split in ("train", "val", "test")
+    )
+    suite = AnomalyDetectionSuite(seed=seed)
+    suite.fit_and_evaluate(train_df, val_df, test_df, tune_hyperparams=tune_hyperparams)
+    adv_summary = AdversarialSecurityEvaluator(suite, seed=seed).run_all_and_save(
+        train_df, test_df, replay_pool=val_df
+    )
+    shield = DefensiveShield(seed=seed).fit(suite, train_df, val_df)
+    def_summary = shield.evaluate_against_attacks(suite, train_df, val_df, test_df)
+    return {
+        "suite": suite,
+        "shield": shield,
+        "phase5_summary": adv_summary,
+        "phase6_summary": def_summary,
+        "clean_link_check": run_clean_link_check(suite, shield),
+        "feature_ablation": run_feature_ablation(
+            train_df, val_df, test_df, seed=seed, tune_hyperparams=tune_hyperparams
+        ),
+    }
+
+
 def run_full_pipeline(
     n_normal: int = 1500,
     n_abnormal: int = 500,
@@ -126,22 +156,10 @@ def run_full_pipeline(
     else:
         ds_stats = json.loads((RESULTS_DIR / "dataset_statistics.json").read_text(encoding="utf-8"))
 
-    train_df = pd.read_parquet(DATA_PROCESSED_DIR / "wireless_dataset_train.parquet")
-    train_bal_df = pd.read_parquet(DATA_PROCESSED_DIR / "wireless_dataset_train_balanced.parquet")
-    val_df = pd.read_parquet(DATA_PROCESSED_DIR / "wireless_dataset_val.parquet")
-    test_df = pd.read_parquet(DATA_PROCESSED_DIR / "wireless_dataset_test.parquet")
-
-    suite = AnomalyDetectionSuite(seed=seed)
-    evals = suite.fit_and_evaluate(train_df, val_df, test_df, train_balanced_df=train_bal_df)
-
-    adv_eval = AdversarialSecurityEvaluator(suite, seed=seed)
-    adv_summary = adv_eval.run_all_and_save(train_df, train_bal_df, test_df)
-
-    shield = DefensiveShield(seed=seed)
-    shield.fit(suite, train_df, train_bal_df, val_df)
-    def_summary = shield.evaluate_against_attacks(suite, train_df, train_bal_df, test_df)
-
+    sec = retrain_security_stack(seed=seed)
     fig_paths = generate_all_figures(phy_rows, env_df)
+    suite, def_summary = sec["suite"], sec["phase6_summary"]
+    evals = suite.evaluations
 
     append_experiment_record(
         experiment_type="full_pipeline",
@@ -150,9 +168,7 @@ def run_full_pipeline(
             "best_baseline_model": suite.best_model_name,
             "best_baseline_f1": evals[suite.best_model_name].f1_score,
             "defended_clean_f1": def_summary["evasion_defense_comparison"][0]["defended_f1"],
-            "defended_spoof_f1": next(
-                r["defended_f1"] for r in def_summary["evasion_defense_comparison"] if "Spoof" in r["scenario"]
-            ),
+            "defense_failures": def_summary["defense_failures"],
             "poison_recovery_f1": def_summary["poisoning_mitigation"]["sanitized_defended_f1"],
         },
         notes="Automated Phases 1-6 pipeline run",
@@ -164,7 +180,6 @@ def run_full_pipeline(
         "dataset_stats": ds_stats,
         "best_model": suite.best_model_name,
         "phase4_evaluations": {k: v.to_dict() for k, v in evals.items()},
-        "phase5_summary": adv_summary,
-        "phase6_summary": def_summary,
+        **{k: sec[k] for k in ("phase5_summary", "phase6_summary", "clean_link_check", "feature_ablation")},
         "figures": [str(p) for p in fig_paths],
     }

@@ -1,0 +1,74 @@
+{
+  "Dashboard default (23 dBm, 120 m, 2 dBi)": {
+    "n": 60,
+    "mean_snr_db": 36.12332129382826,
+    "out_of_range_warning_rate": 0.0,
+    "false_positive_rate": {
+      "RandomForest": 0.0,
+      "XGBoost": 0.0,
+      "IsolationForest": 0.0,
+      "Autoencoder": 0.0,
+      "DefensiveShield": 0.0
+    }
+  },
+  "40 dBm": {
+    "n": 60,
+    "mean_snr_db": 53.123321293828255,
+    "out_of_range_warning_rate": 0.0,
+    "false_positive_rate": {
+      "RandomForest": 0.0,
+      "XGBoost": 0.0,
+      "IsolationForest": 0.0,
+      "Autoencoder": 0.0,
+      "DefensiveShield": 0.0
+    }
+  },
+  "10 m": {
+    "n": 60,
+    "mean_snr_db": 57.70694621478076,
+    "out_of_range_warning_rate": 0.0,
+    "false_positive_rate": {
+      "RandomForest": 0.0,
+      "XGBoost": 0.0,
+      "IsolationForest": 0.0,
+      "Autoencoder": 0.0,
+      "DefensiveShield": 0.0
+    }
+  },
+  "20 dBi gains": {
+    "n": 60,
+    "mean_snr_db": 72.12332129382827,
+    "out_of_range_warning_rate": 0.0,
+    "false_positive_rate": {
+      "RandomForest": 0.0,
+      "XGBoost": 0.0,
+      "IsolationForest": 0.0,
+      "Autoencoder": 0.0,
+      "DefensiveShield": 0.0
+    }
+  },
+  "40 dBm + 10 m + 20 dBi gains": {
+    "n": 60,
+    "mean_snr_db": 110.70694621478076,
+    "out_of_range_warning_rate": 1.0,
+    "false_positive_rate": {
+      "RandomForest": 0.0,
+      "XGBoost": 0.0,
+      "IsolationForest": 0.3333333333333333,
+      "Autoencoder": 0.0,
+      "DefensiveShield": 0.0
+    }
+  },
+  "28 GHz (never trained)": {
+    "n": 60,
+    "mean_snr_db": 18.0615215539894,
+    "out_of_range_warning_rate": 1.0,
+    "false_positive_rate": {
+      "RandomForest": 0.55,
+      "XGBoost": 0.43333333333333335,
+      "IsolationForest": 0.7833333333333333,
+      "Autoencoder": 1.0,
+      "DefensiveShield": 0.48333333333333334
+    }
+  }
+}

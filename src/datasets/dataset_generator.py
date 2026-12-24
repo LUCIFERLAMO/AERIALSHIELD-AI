@@ -8,7 +8,7 @@ samples from the Phase 2 WirelessEnvironmentSimulator (backed by NVIDIA Sionna).
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -27,7 +27,10 @@ from src.config import (
     RESULTS_DIR,
     ensure_project_dirs,
 )
+from src.datasets.balancing import synthesize_minority
 from src.environment.wireless_env import WirelessEnvironmentSimulator
+from src.interference.interference_model import compute_interference_budget
+from src.propagation.channel_models import compute_propagation_loss
 
 ANOMALY_TYPES: Tuple[str, ...] = (
     "normal",
@@ -38,11 +41,28 @@ ANOMALY_TYPES: Tuple[str, ...] = (
     "severe_blockage",
 )
 
-# Observable receiver & link-telemetry features (no oracle ground-truth leakage).
-OBSERVABLE_FEATURES: List[str] = [
+# Link settings are drawn from the same ranges for normal and abnormal samples. If the two
+# classes used different ranges, a detector could read the label from the settings alone.
+TX_POWER_RANGE_DBM = (10.0, 40.0)
+ANTENNA_GAIN_RANGE_DBI = (0.0, 20.0)
+DISTANCE_RANGE_M = (5.0, 1000.0)  # log-uniform
+CARRIER_FREQS_GHZ = (2.4, 3.5, 5.8)
+BANDWIDTHS_MHZ = (10.0, 20.0, 40.0)
+SYMBOLS_PER_BATCH = (128, 256, 512, 1024)
+
+# SINR per symbol for an uncoded BER of roughly 1e-3, plus a margin for shadowing. A link is only
+# sampled if it was planned to work; "normal" therefore never means an already dead link.
+REQUIRED_SINR_DB: Dict[str, float] = {"QPSK": 10.0, "16QAM": 17.0, "64QAM": 23.0}
+LINK_MARGIN_DB = 3.0
+
+# Telemetry features used by the detectors. NOT all of them could be measured by a real
+# receiver: see FEATURE_PROVENANCE below.
+TELEMETRY_FEATURES: List[str] = [
     "carrier_freq_ghz",
     "bandwidth_mhz",
     "tx_power_dbm",
+    "tx_gain_dbi",
+    "rx_gain_dbi",
     "distance_m",
     "num_bits_per_symbol",
     "fspl_db",
@@ -65,14 +85,56 @@ OBSERVABLE_FEATURES: List[str] = [
     "snr_minus_sinr_db",
 ]
 
+# Where each feature comes from in this simulation:
+# - config:       link settings the operator already knows
+# - receiver:     computable from received samples alone
+# - reference:    needs known transmitted bits/symbols (pilots or test frames)
+# - ground_truth: uses exact simulator values that a real receiver could only estimate:
+#                 noise-free signal, noise and interference powers, or quantities scaled by them
+FEATURE_PROVENANCE: Dict[str, str] = {
+    "carrier_freq_ghz": "config",
+    "bandwidth_mhz": "config",
+    "tx_power_dbm": "config",
+    "tx_gain_dbi": "config",
+    "rx_gain_dbi": "config",
+    "distance_m": "config",
+    "num_bits_per_symbol": "config",
+    "fspl_db": "config",
+    "thermal_noise_dbm": "config",
+    "rssi_dbm": "receiver",
+    "rx_iq_kurtosis": "receiver",
+    "ber": "reference",
+    "ser": "reference",
+    "evm_pct": "reference",
+    "rx_power_dbm": "ground_truth",  # exact desired-signal power, separated from interference
+    "snr_db": "ground_truth",
+    "sinr_db": "ground_truth",  # uses the exact interference power
+    "rssi_minus_rx_power_db": "ground_truth",  # non-zero only through interference and noise
+    "snr_minus_sinr_db": "ground_truth",  # exactly 0 dB if and only if no interferer exists
+    "rx_power_norm": "ground_truth",  # normalized by the exact desired-signal power
+    "rx_amp_std": "ground_truth",  # same normalization
+    "llr_mean_abs": "ground_truth",  # the demapper is given the exact SINR as noise variance
+    "llr_std_abs": "ground_truth",
+    "llr_min_abs": "ground_truth",
+    "llr_low_conf_ratio": "ground_truth",
+}
+
+
+def features_from(*sources: str) -> List[str]:
+    """Telemetry features whose provenance is one of `sources`, in canonical order."""
+    return [f for f in TELEMETRY_FEATURES if FEATURE_PROVENANCE[f] in sources]
+
+
 FEATURE_DESCRIPTIONS: Dict[str, str] = {
     "carrier_freq_ghz": "RF carrier frequency in GHz (e.g. 2.4, 3.5, 5.8 GHz).",
     "bandwidth_mhz": "Channel bandwidth in MHz affecting thermal noise floor.",
     "tx_power_dbm": "Configured transmitter output power in dBm.",
+    "tx_gain_dbi": "Transmit antenna gain in dBi.",
+    "rx_gain_dbi": "Receive antenna gain in dBi.",
     "distance_m": "Transmitter-receiver separation distance in meters.",
     "num_bits_per_symbol": "Modulation order bits/symbol (2=QPSK, 4=16QAM, 6=64QAM).",
     "fspl_db": "Free-Space Path Loss in dB at (distance_m, carrier_freq_ghz).",
-    "rx_power_dbm": "Estimated desired signal received power in dBm (pilot-derived).",
+    "rx_power_dbm": "Exact desired-signal received power in dBm, taken from the simulator (not estimated).",
     "thermal_noise_dbm": "Receiver thermal noise floor in dBm (-173.98 + 10log10(B) + NF).",
     "rssi_dbm": "Wideband Received Signal Strength Indicator (signal + interference + noise) in dBm.",
     "snr_db": "Signal-to-Noise Ratio (desired signal / thermal noise) in dB.",
@@ -99,7 +161,6 @@ class DatasetArtifacts:
     raw_csv_path: Path
     raw_parquet_path: Path
     train_parquet_path: Path
-    train_balanced_parquet_path: Path
     val_parquet_path: Path
     test_parquet_path: Path
     scaler_path: Path
@@ -114,54 +175,65 @@ class WirelessDatasetGenerator:
         self.seed = seed
         self.env_sim = WirelessEnvironmentSimulator()
 
-    def _sample_normal_config(self, rng: np.random.Generator, idx: int) -> EnvironmentConfig:
-        freq = float(rng.choice([2.4, 3.5, 5.8]))
-        mod = str(rng.choice(["QPSK", "16QAM", "64QAM"], p=[0.45, 0.35, 0.20]))
-        demapper = str(rng.choice(["app", "maxlog"], p=[0.7, 0.3]))
-        tx_pwr = float(rng.uniform(18.0, 26.0))
-
-        # Keep normal regime within healthy link budget (mostly LoS or light indoor glass/wood)
-        max_dist = 220.0 if mod == "64QAM" else (350.0 if mod == "16QAM" else 550.0)
-        dist = float(rng.uniform(15.0, max_dist))
-
-        obstacles: List[ObstacleSpec] = []
-        is_los = True
-        if rng.random() < 0.25:
-            mat = str(rng.choice(["glass", "wood", "drywall"]))
-            obstacles = [ObstacleSpec(material=mat, count=1, thickness_factor=float(rng.uniform(0.6, 1.1)))]
-            is_los = False
-
-        # Occasional mild background adjacent-channel interferer (low power / distant)
-        interferers: List[InterfererSpec] = []
-        if rng.random() < 0.25:
-            interferers = [
-                InterfererSpec(
-                    name="Benign-Neighbor",
-                    tx_power_dbm=float(rng.uniform(5.0, 14.0)),
-                    distance_m=float(rng.uniform(250.0, 700.0)),
-                    frequency_overlap=float(rng.uniform(0.05, 0.20)),
-                    waveform="cochannel_qam",
-                )
-            ]
-
-        return EnvironmentConfig(
-            carrier_freq_ghz=freq,
-            bandwidth_mhz=float(rng.choice([10.0, 20.0, 40.0])),
-            tx_power_dbm=tx_pwr,
-            tx_gain_dbi=2.0,
-            rx_gain_dbi=2.0,
-            rx_noise_figure_db=7.0,
-            distance_m=dist,
-            is_los=is_los,
-            shadowing_std_db=1.5,
-            obstacles=obstacles,
-            interferers=interferers,
-            modulation=mod,
-            demapping_method=demapper,
-            batch_size=4,
-            num_symbols_per_batch=256,
-            seed=self.seed + idx,
+    @staticmethod
+    def _planned_sinr_db(cfg: EnvironmentConfig) -> float:
+        """Link-budget SINR of a configuration before random shadowing."""
+        prop = compute_propagation_loss(
+            distance_m=cfg.distance_m,
+            carrier_freq_ghz=cfg.carrier_freq_ghz,
+            tx_power_dbm=cfg.tx_power_dbm,
+            tx_gain_dbi=cfg.tx_gain_dbi,
+            rx_gain_dbi=cfg.rx_gain_dbi,
+            bandwidth_mhz=cfg.bandwidth_mhz,
+            rx_noise_figure_db=cfg.rx_noise_figure_db,
+            is_los=cfg.is_los,
+            obstacles=cfg.obstacles,
         )
+        return compute_interference_budget(
+            prop.rx_power_dbm, prop.thermal_noise_dbm, cfg.carrier_freq_ghz, cfg.rx_gain_dbi, cfg.interferers
+        ).sinr_db
+
+    def _sample_link_config(self, rng: np.random.Generator, seed: int) -> EnvironmentConfig:
+        """Draw a healthy link: random settings, mild obstacles, possibly a benign neighbor."""
+        while True:
+            obstacles: List[ObstacleSpec] = []
+            if rng.random() < 0.25:
+                mat = str(rng.choice(["glass", "wood", "drywall"]))
+                obstacles = [ObstacleSpec(material=mat, count=1, thickness_factor=float(rng.uniform(0.6, 1.1)))]
+            interferers: List[InterfererSpec] = []
+            if rng.random() < 0.25:
+                interferers = [
+                    InterfererSpec(
+                        name="Benign-Neighbor",
+                        tx_power_dbm=float(rng.uniform(5.0, 14.0)),
+                        distance_m=float(rng.uniform(250.0, 700.0)),
+                        frequency_overlap=float(rng.uniform(0.05, 0.20)),
+                        waveform="cochannel_qam",
+                    )
+                ]
+            cfg = EnvironmentConfig(
+                carrier_freq_ghz=float(rng.choice(CARRIER_FREQS_GHZ)),
+                bandwidth_mhz=float(rng.choice(BANDWIDTHS_MHZ)),
+                tx_power_dbm=float(rng.uniform(*TX_POWER_RANGE_DBM)),
+                tx_gain_dbi=float(rng.uniform(*ANTENNA_GAIN_RANGE_DBI)),
+                rx_gain_dbi=float(rng.uniform(*ANTENNA_GAIN_RANGE_DBI)),
+                rx_noise_figure_db=7.0,
+                distance_m=float(np.exp(rng.uniform(*np.log(DISTANCE_RANGE_M)))),
+                is_los=not obstacles,
+                shadowing_std_db=1.5,
+                obstacles=obstacles,
+                interferers=interferers,
+                modulation=str(rng.choice(["QPSK", "16QAM", "64QAM"], p=[0.45, 0.35, 0.20])),
+                demapping_method=str(rng.choice(["app", "maxlog"], p=[0.7, 0.3])),
+                batch_size=8,
+                num_symbols_per_batch=int(rng.choice(SYMBOLS_PER_BATCH)),
+                seed=seed,
+            )
+            if self._planned_sinr_db(cfg) >= REQUIRED_SINR_DB[cfg.modulation] + LINK_MARGIN_DB:
+                return cfg
+
+    def _sample_normal_config(self, rng: np.random.Generator, idx: int) -> EnvironmentConfig:
+        return self._sample_link_config(rng, seed=self.seed + idx)
 
     def _sample_anomaly_config(
         self,
@@ -169,91 +241,45 @@ class WirelessDatasetGenerator:
         anomaly_type: str,
         idx: int,
     ) -> EnvironmentConfig:
-        freq = float(rng.choice([2.4, 3.5, 5.8]))
-        mod = str(rng.choice(["QPSK", "16QAM", "64QAM"], p=[0.45, 0.35, 0.20]))
-        demapper = str(rng.choice(["app", "maxlog"], p=[0.7, 0.3]))
-        tx_pwr = float(rng.uniform(18.0, 25.0))
-        dist = float(rng.uniform(30.0, 280.0))
+        """Take a healthy link from the normal distribution and add one hostile condition."""
+        link = self._sample_link_config(rng, seed=self.seed + 50_000 + idx)
 
-        obstacles: List[ObstacleSpec] = []
-        interferers: List[InterfererSpec] = []
-        is_los = True
-        shadowing = 1.5
-        nlos_excess = 0.0
+        def _emitter(name: str, waveform: str, power, distance, overlap, duty: float = 1.0) -> InterfererSpec:
+            return InterfererSpec(
+                name=name,
+                tx_power_dbm=float(rng.uniform(*power)),
+                distance_m=float(rng.uniform(*distance)),
+                frequency_overlap=float(rng.uniform(*overlap)),
+                waveform=waveform,
+                duty_cycle=duty,
+            )
 
         if anomaly_type == "barrage_jamming":
-            interferers = [
-                InterfererSpec(
-                    name="Barrage-Jammer",
-                    tx_power_dbm=float(rng.uniform(18.0, 34.0)),
-                    distance_m=float(rng.uniform(20.0, 160.0)),
-                    frequency_overlap=float(rng.uniform(0.75, 1.0)),
-                    waveform="awgn_barrage",
-                )
-            ]
+            hostile = [_emitter("Barrage-Jammer", "awgn_barrage", (18.0, 34.0), (20.0, 160.0), (0.75, 1.0))]
         elif anomaly_type == "pulsed_jamming":
-            interferers = [
-                InterfererSpec(
-                    name="Pulsed-Jammer",
-                    tx_power_dbm=float(rng.uniform(20.0, 36.0)),
-                    distance_m=float(rng.uniform(20.0, 150.0)),
-                    frequency_overlap=float(rng.uniform(0.70, 1.0)),
-                    waveform="pulsed_jammer",
-                    duty_cycle=float(rng.uniform(0.15, 0.65)),
-                )
-            ]
+            duty = float(rng.uniform(0.15, 0.65))
+            hostile = [_emitter("Pulsed-Jammer", "pulsed_jammer", (20.0, 36.0), (20.0, 150.0), (0.70, 1.0), duty)]
         elif anomaly_type == "tone_jamming":
-            interferers = [
-                InterfererSpec(
-                    name="Tone-Jammer",
-                    tx_power_dbm=float(rng.uniform(17.0, 33.0)),
-                    distance_m=float(rng.uniform(20.0, 170.0)),
-                    frequency_overlap=float(rng.uniform(0.80, 1.0)),
-                    waveform="tone_jammer",
-                )
-            ]
+            hostile = [_emitter("Tone-Jammer", "tone_jammer", (17.0, 33.0), (20.0, 170.0), (0.80, 1.0))]
         elif anomaly_type == "cochannel_interference":
-            n_int = int(rng.choice([1, 2]))
-            for j in range(n_int):
-                interferers.append(
-                    InterfererSpec(
-                        name=f"Rogue-Tx-{j+1}",
-                        tx_power_dbm=float(rng.uniform(16.0, 29.0)),
-                        distance_m=float(rng.uniform(25.0, 180.0)),
-                        frequency_overlap=float(rng.uniform(0.65, 1.0)),
-                        waveform="cochannel_qam",
-                    )
-                )
+            hostile = [
+                _emitter(f"Rogue-Tx-{j + 1}", "cochannel_qam", (16.0, 29.0), (25.0, 180.0), (0.65, 1.0))
+                for j in range(int(rng.choice([1, 2])))
+            ]
         elif anomaly_type == "severe_blockage":
-            is_los = False
-            shadowing = 4.5
             mat = str(rng.choice(["concrete", "metal", "brick"]))
             count = int(rng.choice([2, 3])) if mat != "metal" else int(rng.choice([1, 2]))
-            obstacles = [ObstacleSpec(material=mat, count=count, thickness_factor=float(rng.uniform(1.0, 1.6)))]
-            dist = float(rng.uniform(180.0, 750.0))
-            nlos_excess = float(rng.uniform(5.0, 14.0))
+            blocker = ObstacleSpec(material=mat, count=count, thickness_factor=float(rng.uniform(1.0, 1.6)))
+            return replace(
+                link,
+                is_los=False,
+                shadowing_std_db=4.5,
+                nlos_excess_loss_db=float(rng.uniform(5.0, 14.0)),
+                obstacles=link.obstacles + [blocker],
+            )
         else:
             raise ValueError(f"Unknown anomaly_type '{anomaly_type}'.")
-
-        return EnvironmentConfig(
-            carrier_freq_ghz=freq,
-            bandwidth_mhz=float(rng.choice([10.0, 20.0, 40.0])),
-            tx_power_dbm=tx_pwr,
-            tx_gain_dbi=2.0,
-            rx_gain_dbi=2.0,
-            rx_noise_figure_db=7.0,
-            distance_m=dist,
-            is_los=is_los,
-            shadowing_std_db=shadowing,
-            nlos_excess_loss_db=nlos_excess,
-            obstacles=obstacles,
-            interferers=interferers,
-            modulation=mod,
-            demapping_method=demapper,
-            batch_size=4,
-            num_symbols_per_batch=256,
-            seed=self.seed + 50_000 + idx,
-        )
+        return replace(link, interferers=link.interferers + hostile)
 
     def generate_raw_dataframe(
         self,
@@ -302,7 +328,7 @@ class WirelessDatasetGenerator:
         """Sanitize missing/infinite values, enforce numeric dtypes, and clip extremes."""
         clean = df.copy()
         clean.replace([np.inf, -np.inf], np.nan, inplace=True)
-        for col in OBSERVABLE_FEATURES:
+        for col in TELEMETRY_FEATURES:
             if col not in clean.columns:
                 continue
             clean[col] = pd.to_numeric(clean[col], errors="coerce")
@@ -333,37 +359,17 @@ class WirelessDatasetGenerator:
         train_df: pd.DataFrame,
         seed: int = 42,
     ) -> pd.DataFrame:
-        """Balance minority anomaly classes in training split via jittered oversampling.
+        """Return train_df plus jittered minority copies so both labels are equally common.
 
-        Uses controlled minority-class oversampling with tiny Gaussian noise (1% of
-        feature std) on continuous features, applied ONLY to the training split.
+        For final model fitting only. Never call this before a cross-validation split:
+        use `src.datasets.balancing.make_oversampler` inside the CV pipeline instead.
         """
-        rng = np.random.default_rng(seed)
-        normal_df = train_df[train_df["label"] == 0]
-        abnormal_df = train_df[train_df["label"] == 1]
-
-        n_norm = len(normal_df)
-        n_abn = len(abnormal_df)
-        if n_abn == 0 or n_abn >= n_norm:
+        x = train_df[TELEMETRY_FEATURES].to_numpy(dtype=np.float64)
+        synth, source, _ = synthesize_minority(x, train_df["label"].to_numpy(), TELEMETRY_FEATURES, seed)
+        if len(source) == 0:
             return train_df.copy()
-
-        needed = n_norm - n_abn
-        sampled_indices = rng.choice(abnormal_df.index.to_numpy(), size=needed, replace=True)
-        synth_df = abnormal_df.loc[sampled_indices].copy()
-
-        continuous_cols = [
-            c
-            for c in OBSERVABLE_FEATURES
-            if c not in ("carrier_freq_ghz", "bandwidth_mhz", "num_bits_per_symbol")
-        ]
-        stds = train_df[continuous_cols].std().replace(0.0, 1e-6)
-        for col in continuous_cols:
-            noise = rng.normal(0.0, 0.01 * float(stds[col]), size=len(synth_df))
-            synth_df[col] = synth_df[col].to_numpy() + noise
-        synth_df["ber"] = synth_df["ber"].clip(0.0, 0.5)
-        synth_df["ser"] = synth_df["ser"].clip(0.0, 1.0)
-        synth_df["llr_low_conf_ratio"] = synth_df["llr_low_conf_ratio"].clip(0.0, 1.0)
-
+        synth_df = train_df.iloc[source].copy()
+        synth_df[TELEMETRY_FEATURES] = synth
         balanced = pd.concat([train_df, synth_df], ignore_index=True)
         return balanced.sample(frac=1.0, random_state=seed).reset_index(drop=True)
 
@@ -404,42 +410,38 @@ class WirelessDatasetGenerator:
         train_df = train_df.reset_index(drop=True)
         val_df = val_df.reset_index(drop=True)
         test_df = test_df.reset_index(drop=True)
-        train_bal_df = self.balance_training_split(train_df, seed=self.seed)
 
-        # Fit RobustScaler ONLY on unbalanced training features (zero leakage)
+        # Fit RobustScaler on training features only
         scaler = RobustScaler()
-        scaler.fit(train_df[OBSERVABLE_FEATURES].to_numpy(dtype=np.float64))
+        scaler.fit(train_df[TELEMETRY_FEATURES].to_numpy(dtype=np.float64))
         scaler_path = DATA_PROCESSED_DIR / f"{output_prefix}_scaler.joblib"
         joblib.dump(scaler, scaler_path)
 
         train_pq = DATA_PROCESSED_DIR / f"{output_prefix}_train.parquet"
-        train_bal_pq = DATA_PROCESSED_DIR / f"{output_prefix}_train_balanced.parquet"
         val_pq = DATA_PROCESSED_DIR / f"{output_prefix}_val.parquet"
         test_pq = DATA_PROCESSED_DIR / f"{output_prefix}_test.parquet"
 
         train_df.to_parquet(train_pq, index=False)
-        train_bal_df.to_parquet(train_bal_pq, index=False)
         val_df.to_parquet(val_pq, index=False)
         test_df.to_parquet(test_pq, index=False)
 
         # Also export CSV versions for convenience & inspection
         train_df.to_csv(DATA_PROCESSED_DIR / f"{output_prefix}_train.csv", index=False)
-        train_bal_df.to_csv(DATA_PROCESSED_DIR / f"{output_prefix}_train_balanced.csv", index=False)
         val_df.to_csv(DATA_PROCESSED_DIR / f"{output_prefix}_val.csv", index=False)
         test_df.to_csv(DATA_PROCESSED_DIR / f"{output_prefix}_test.csv", index=False)
 
         stats = {
             "total_samples": int(len(clean_df)),
-            "num_features": len(OBSERVABLE_FEATURES),
-            "features": OBSERVABLE_FEATURES,
+            "num_features": len(TELEMETRY_FEATURES),
+            "features": TELEMETRY_FEATURES,
             "feature_descriptions": FEATURE_DESCRIPTIONS,
+            "feature_provenance": FEATURE_PROVENANCE,
             "label_counts": {str(k): int(v) for k, v in clean_df["label"].value_counts().items()},
             "anomaly_type_counts": {
                 str(k): int(v) for k, v in clean_df["anomaly_type"].value_counts().items()
             },
             "splits": {
-                "train_raw": len(train_df),
-                "train_balanced": len(train_bal_df),
+                "train": len(train_df),
                 "val": len(val_df),
                 "test": len(test_df),
             },
@@ -449,7 +451,7 @@ class WirelessDatasetGenerator:
             .mean()
             .round(4)
             .to_dict(orient="index"),
-            "feature_summary": clean_df[OBSERVABLE_FEATURES].describe().round(4).to_dict(),
+            "feature_summary": clean_df[TELEMETRY_FEATURES].describe().round(4).to_dict(),
         }
         stats_path = RESULTS_DIR / "dataset_statistics.json"
         stats_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
@@ -458,7 +460,6 @@ class WirelessDatasetGenerator:
             raw_csv_path=raw_csv,
             raw_parquet_path=raw_pq,
             train_parquet_path=train_pq,
-            train_balanced_parquet_path=train_bal_pq,
             val_parquet_path=val_pq,
             test_parquet_path=test_pq,
             scaler_path=scaler_path,
