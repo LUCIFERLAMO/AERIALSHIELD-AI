@@ -174,3 +174,11 @@ air_shield_project/
 - [API Reference](docs/api_reference.md)
 - [Dataset & Feature Specification](docs/features.md)
 - [Research Methodology & Security Findings Report](reports/research_report.md)
+
+---
+
+## Contributing & License
+
+Contributions, issues, and feature requests are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
+
+This project is licensed under the **MIT License** — see [LICENSE](LICENSE) for details.
